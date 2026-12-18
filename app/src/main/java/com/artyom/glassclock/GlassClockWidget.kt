@@ -8,6 +8,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.*
+import android.hardware.HardwareBuffer
+import android.media.ImageReader
 import android.net.Uri
 import android.os.Bundle
 import android.widget.RemoteViews
@@ -106,11 +108,9 @@ class GlassClockWidget : AppWidgetProvider() {
                 float b = bgTex.eval(uvB).b;
                 float3 refracted = float3(r, g, b);
 
-                // Золотистое оптическое поглощение в цвет глаз (#F5E29C / #E8C568)
                 float3 goldFilter = float3(0.96, 0.88, 0.61);
                 float3 tinted = mix(refracted, refracted * goldFilter * 1.25 + goldFilter * 0.22, goldTint);
 
-                // Эффект Френеля и направленный блик по фаске
                 float fresnel = pow(1.0 - clamp(normal.z, 0.0, 1.0), 2.0);
                 float3 lightDir = normalize(float3(-0.45, -0.75, 0.55));
                 float spec = pow(max(dot(normal, lightDir), 0.0), 14.0);
@@ -186,7 +186,7 @@ class GlassClockWidget : AppWidgetProvider() {
             maskCanvas.drawText(hours, width / 2f, height * 0.43f, textPaint)
             maskCanvas.drawText(minutes, width / 2f, height * 0.85f, textPaint)
 
-            // 3. Карта высот для 3D-фаски (мягко размытая маска)
+            // 3. Карта высот для 3D-фаски
             val heightBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             val heightCanvas = Canvas(heightBitmap)
             val blurPaint = Paint(textPaint).apply {
@@ -195,10 +195,7 @@ class GlassClockWidget : AppWidgetProvider() {
             heightCanvas.drawText(hours, width / 2f, height * 0.43f, blurPaint)
             heightCanvas.drawText(minutes, width / 2f, height * 0.85f, blurPaint)
 
-            // 4. Рендер через AGSL RuntimeShader
-            val output = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            val outCanvas = Canvas(output)
-
+            // 4. Аппаратный GPU-рендер через HardwareRenderer + AGSL RuntimeShader
             val runtimeShader = RuntimeShader(GLASS_AGSL).apply {
                 setInputShader("bgTex", BitmapShader(bgBitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
                 setInputShader("maskTex", BitmapShader(maskBitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP))
@@ -212,7 +209,44 @@ class GlassClockWidget : AppWidgetProvider() {
             val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 shader = runtimeShader
             }
-            outCanvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), shaderPaint)
+
+            val imageReader = ImageReader.newInstance(
+                width,
+                height,
+                PixelFormat.RGBA_8888,
+                1,
+                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+            )
+            val renderNode = RenderNode("GlassClock").apply {
+                setPosition(0, 0, width, height)
+            }
+            val hwCanvas = renderNode.beginRecording()
+            hwCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            hwCanvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), shaderPaint)
+            renderNode.endRecording()
+
+            val renderer = HardwareRenderer().apply {
+                setSurface(imageReader.surface)
+                setContentRoot(renderNode)
+            }
+            renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+
+            val image = imageReader.acquireNextImage()
+            val hwBuffer = image?.hardwareBuffer
+            val output = if (hwBuffer != null) {
+                val hwBmp = Bitmap.wrapHardwareBuffer(hwBuffer, ColorSpace.get(ColorSpace.Named.SRGB))
+                val swBmp = hwBmp?.copy(Bitmap.Config.ARGB_8888, false)
+                    ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                hwBmp?.recycle()
+                hwBuffer.close()
+                swBmp
+            } else {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            }
+
+            image?.close()
+            renderer.destroy()
+            imageReader.close()
 
             return output
         }
